@@ -1,0 +1,533 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'WAF IP Blocker - Lambda-based GetSampledRequests processor'
+
+Parameters:
+  WebACLArn:
+    Type: String
+    Description: ARN of the WAF WebACL (Must be a CloudFront Scope Web ACL)
+
+  RateLimitRuleNames:
+    Type: CommaDelimitedList
+    Description: Comma-separated list of Rate Based Rule names to monitor
+    Default: RateLimitRule
+
+  BlockDurationMinutes:
+    Type: CommaDelimitedList
+    Description: Block durations in minutes, mapping to the rules above
+    Default: 60
+
+  S3BucketArn:
+    Type: String
+    Description: ARN of the S3 bucket containing WAF logs
+
+Resources:
+  # --- IAM Roles ---
+  SamplerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: WAFBlockerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - wafv2:GetSampledRequests
+                  - wafv2:GetIPSet
+                  - wafv2:UpdateIPSet
+                  - wafv2:ListIPSets
+                  - wafv2:GetWebACL
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*'
+
+  LogProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LogProcessorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub '${S3BucketArn}/*'
+              - Effect: Allow
+                Action:
+                  - wafv2:GetIPSet
+                  - wafv2:UpdateIPSet
+                  - wafv2:ListIPSets
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                Resource: !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*'
+
+  WebACLUpdaterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: WAFUpdatePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - wafv2:GetWebACL
+                  - wafv2:UpdateWebACL
+                  - wafv2:CreateIPSet
+                  - wafv2:DeleteIPSet
+                  - wafv2:GetIPSet
+                  - wafv2:ListIPSets
+                  - dynamodb:CreateTable
+                  - dynamodb:DeleteTable
+                  - dynamodb:DescribeTable
+                  - dynamodb:UpdateTimeToLive
+                Resource: '*'
+
+  S3NotificationSetupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3NotificationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketNotification
+                  - s3:PutBucketNotification
+                Resource: !Ref S3BucketArn
+
+  # --- Sampler Lambda (replaces EC2) ---
+  SamplerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SetupResources
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SamplerRole.Arn
+      Timeout: 70
+      MemorySize: 128
+      Environment:
+        Variables:
+          WEBACL_ARN: !Ref WebACLArn
+          STACK_NAME: !Ref AWS::StackName
+          RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
+          BLOCK_DURATIONS: !Join [',', !Ref BlockDurationMinutes]
+      Code:
+        ZipFile: |
+          import boto3, os, time, logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          wafv2 = boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+
+          WEBACL_ARN = os.environ['WEBACL_ARN']
+          STACK_NAME = os.environ['STACK_NAME']
+          RULES = [r.strip() for r in os.environ['RATE_LIMIT_RULES'].split(',')]
+          DURATIONS = [int(d.strip()) for d in os.environ['BLOCK_DURATIONS'].split(',')]
+
+          # Cache ipset IDs on cold start
+          rule_config = {}
+          for idx, rule in enumerate(RULES):
+              ipset_name = f'{STACK_NAME}-{rule}-BlockedIPs'
+              table_name = f'{STACK_NAME}-{rule}-IPs'
+              ipsets = wafv2.list_ip_sets(Scope='CLOUDFRONT')
+              ipset_id = next((s['Id'] for s in ipsets['IPSets'] if s['Name'] == ipset_name), None)
+              dur = DURATIONS[idx] if idx < len(DURATIONS) else DURATIONS[0]
+              rule_config[rule] = {'ipset_id': ipset_id, 'ipset_name': ipset_name, 'table': dynamodb.Table(table_name), 'duration': dur}
+
+          def process_once():
+              end_time = int(time.time())
+              start_time = end_time - 15
+              for rule, cfg in rule_config.items():
+                  try:
+                      resp = wafv2.get_sampled_requests(
+                          WebAclArn=WEBACL_ARN, RuleMetricName=rule, Scope='CLOUDFRONT',
+                          TimeWindow={'StartTime': start_time, 'EndTime': end_time}, MaxItems=500)
+                      blocked = {s['Request']['ClientIP'] for s in resp.get('SampledRequests', []) if s.get('Action') == 'BLOCK'}
+                      if blocked:
+                          ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=cfg['ipset_id'], Name=cfg['ipset_name'])
+                          current = set(ipset['IPSet']['Addresses'])
+                          expire = int(time.time()) + cfg['duration'] * 60
+                          changed = False
+                          for ip in blocked:
+                              cidr = f'{ip}/32'
+                              if cidr not in current:
+                                  current.add(cidr)
+                                  changed = True
+                                  cfg['table'].put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
+                          if changed:
+                              wafv2.update_ip_set(Scope='CLOUDFRONT', Id=cfg['ipset_id'], Name=cfg['ipset_name'],
+                                                  Addresses=list(current), LockToken=ipset['LockToken'])
+                              logger.info(f'Added {len(blocked)} IPs for {rule}')
+                  except Exception as e:
+                      logger.error(f'Error processing {rule}: {e}')
+
+          def handler(event, context):
+              deadline = time.time() + 55
+              while time.time() < deadline:
+                  process_once()
+                  remaining = deadline - time.time()
+                  if remaining > 1:
+                      time.sleep(1)
+                  else:
+                      break
+
+  SamplerSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt SamplerFunction.Arn
+          Id: SamplerTarget
+
+  SamplerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SamplerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SamplerSchedule.Arn
+
+  # --- S3 Log Processor Lambda ---
+  LogProcessorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SetupResources
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LogProcessorRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+          RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
+          BLOCK_DURATIONS: !Join [',', !Ref BlockDurationMinutes]
+      Code:
+        ZipFile: |
+          import boto3, json, gzip, os, time
+          from urllib.parse import unquote_plus
+
+          s3 = boto3.client('s3')
+          wafv2 = boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+
+          STACK_NAME = os.environ['STACK_NAME']
+          RULES = [r.strip() for r in os.environ['RATE_LIMIT_RULES'].split(',')]
+          DURATIONS = [int(d.strip()) for d in os.environ['BLOCK_DURATIONS'].split(',')]
+
+          def handler(event, context):
+              for record in event['Records']:
+                  bucket = record['s3']['bucket']['name']
+                  key = unquote_plus(record['s3']['object']['key'])
+                  obj = s3.get_object(Bucket=bucket, Key=key)
+                  with gzip.GzipFile(fileobj=obj['Body']) as f:
+                      for line in f:
+                          try:
+                              log = json.loads(line)
+                              if log.get('action') == 'BLOCK':
+                                  rule_name = log.get('terminatingRuleId', '')
+                                  if rule_name in RULES:
+                                      ip = log.get('httpRequest', {}).get('clientIp')
+                                      if ip:
+                                          add_ip(rule_name, ip)
+                          except: pass
+
+          def add_ip(rule_name, ip):
+              ipset_name = f'{STACK_NAME}-{rule_name}-BlockedIPs'
+              table_name = f'{STACK_NAME}-{rule_name}-IPs'
+              cidr = f'{ip}/32'
+              table = dynamodb.Table(table_name)
+              if table.get_item(Key={'ip': cidr}).get('Item'):
+                  return
+              ipsets = wafv2.list_ip_sets(Scope='CLOUDFRONT')
+              ipset_id = next((s['Id'] for s in ipsets['IPSets'] if s['Name'] == ipset_name), None)
+              ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name)
+              if cidr not in ipset['IPSet']['Addresses']:
+                  idx = RULES.index(rule_name) if rule_name in RULES else 0
+                  dur = DURATIONS[idx] if idx < len(DURATIONS) else DURATIONS[0]
+                  expire = int(time.time()) + dur * 60
+                  wafv2.update_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name,
+                                      Addresses=ipset['IPSet']['Addresses'] + [cidr], LockToken=ipset['LockToken'])
+                  table.put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
+
+  S3InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LogProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Ref S3BucketArn
+
+  # --- Cleanup Lambda ---
+  CleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt LogProcessorRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
+          STACK_NAME: !Ref AWS::StackName
+      Code:
+        ZipFile: |
+          import boto3, os, time
+
+          wafv2 = boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+          STACK_NAME = os.environ['STACK_NAME']
+          RULES = [r.strip() for r in os.environ['RATE_LIMIT_RULES'].split(',')]
+
+          def handler(event, context):
+              now = int(time.time())
+              for rule in RULES:
+                  ipset_name = f'{STACK_NAME}-{rule}-BlockedIPs'
+                  table = dynamodb.Table(f'{STACK_NAME}-{rule}-IPs')
+                  res = table.scan()
+                  expired = [i['ip'] for i in res['Items'] if i.get('expire_time', 0) <= now]
+                  if expired:
+                      ipsets = wafv2.list_ip_sets(Scope='CLOUDFRONT')
+                      ipset_id = next((s['Id'] for s in ipsets['IPSets'] if s['Name'] == ipset_name), None)
+                      if ipset_id:
+                          ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name)
+                          current = set(ipset['IPSet']['Addresses'])
+                          for ip in expired:
+                              current.discard(ip)
+                              table.delete_item(Key={'ip': ip})
+                          wafv2.update_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name,
+                                              Addresses=list(current), LockToken=ipset['LockToken'])
+
+  CleanupSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CleanupFunction.Arn
+          Id: CleanupTarget
+
+  CleanupPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CleanupFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CleanupSchedule.Arn
+
+  # --- S3 Notification Setup (Custom Resource) ---
+  S3NotificationSetupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt S3NotificationSetupRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import boto3, json, urllib.request
+
+          s3 = boto3.client('s3')
+
+          def send_cfn(event, context, status, data={}):
+              body = json.dumps({'Status': status, 'Reason': str(data.get('Error', '')),
+                  'PhysicalResourceId': context.log_stream_name, 'StackId': event['StackId'],
+                  'RequestId': event['RequestId'], 'LogicalResourceId': event['LogicalResourceId'],
+                  'NoEcho': False, 'Data': data}).encode()
+              req = urllib.request.Request(event['ResponseURL'], body, {'content-type': ''})
+              req.get_method = lambda: 'PUT'
+              urllib.request.urlopen(req)
+
+          def handler(event, context):
+              try:
+                  bucket_name = event['ResourceProperties']['BucketArn'].split(':')[-1]
+                  lambda_arn = event['ResourceProperties']['LambdaArn']
+                  config_id = f'waf-log-processor-{lambda_arn.split(":")[-1]}'
+                  resp = s3.get_bucket_notification_configuration(Bucket=bucket_name)
+                  config = {k: v for k, v in resp.items() if k != 'ResponseMetadata'}
+                  if event['RequestType'] == 'Delete':
+                      config['LambdaFunctionConfigurations'] = [
+                          c for c in config.get('LambdaFunctionConfigurations', []) if c.get('Id') != config_id]
+                  else:
+                      lcs = config.get('LambdaFunctionConfigurations', [])
+                      if not any(c.get('Id') == config_id for c in lcs):
+                          lcs.append({'Id': config_id, 'LambdaFunctionArn': lambda_arn, 'Events': ['s3:ObjectCreated:*']})
+                      config['LambdaFunctionConfigurations'] = lcs
+                  s3.put_bucket_notification_configuration(Bucket=bucket_name, NotificationConfiguration=config)
+                  send_cfn(event, context, 'SUCCESS')
+              except Exception as e:
+                  send_cfn(event, context, 'FAILED', {'Error': str(e)})
+
+  S3NotificationSetup:
+    Type: Custom::S3NotificationSetup
+    DependsOn: S3InvokePermission
+    Properties:
+      ServiceToken: !GetAtt S3NotificationSetupFunction.Arn
+      BucketArn: !Ref S3BucketArn
+      LambdaArn: !GetAtt LogProcessorFunction.Arn
+
+  # --- WebACL Updater (Custom Resource for IPSet/Rule setup & teardown) ---
+  WebACLUpdaterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt WebACLUpdaterRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import boto3, json, time, urllib.request
+
+          wafv2 = boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.client('dynamodb', region_name='us-east-1')
+
+          def send_cfn(event, context, status, data={}):
+              body = json.dumps({'Status': status, 'Reason': str(data.get('Error', '')),
+                  'PhysicalResourceId': context.log_stream_name, 'StackId': event['StackId'],
+                  'RequestId': event['RequestId'], 'LogicalResourceId': event['LogicalResourceId'],
+                  'NoEcho': False, 'Data': data}).encode()
+              req = urllib.request.Request(event['ResponseURL'], body, {'content-type': ''})
+              req.get_method = lambda: 'PUT'
+              urllib.request.urlopen(req)
+
+          def update_webacl_with_retry(scope, wid, wname, default_action, rules, vis, retries=5):
+              for i in range(retries):
+                  try:
+                      token = wafv2.get_web_acl(Scope=scope, Id=wid, Name=wname)['LockToken']
+                      wafv2.update_web_acl(Scope=scope, Id=wid, Name=wname, DefaultAction=default_action,
+                                           Rules=rules, VisibilityConfig=vis, LockToken=token)
+                      return
+                  except wafv2.exceptions.WAFOptimisticLockException:
+                      if i < retries - 1: time.sleep(2 ** i)
+                      else: raise
+
+          def handler(event, context):
+              try:
+                  props = event['ResourceProperties']
+                  webacl_arn = props['WebACLArn']
+                  rule_names = [r.strip() for r in props['RuleNames'].split(',')]
+                  stack = props['StackName']
+                  parts = webacl_arn.split('/')
+                  wname, wid = parts[-2], parts[-1]
+
+                  if event['RequestType'] == 'Delete':
+                      webacl = wafv2.get_web_acl(Scope='CLOUDFRONT', Id=wid, Name=wname)
+                      rules = [r for r in webacl['WebACL']['Rules'] if not r['Name'].startswith(f'{stack}-BlockRule-')]
+                      for i, r in enumerate(rules): r['Priority'] = i
+                      update_webacl_with_retry('CLOUDFRONT', wid, wname, webacl['WebACL']['DefaultAction'],
+                                               rules, webacl['WebACL']['VisibilityConfig'])
+                      for rule in rule_names:
+                          ipset_name = f'{stack}-{rule}-BlockedIPs'
+                          try:
+                              ipsets = wafv2.list_ip_sets(Scope='CLOUDFRONT')
+                              t = next((s for s in ipsets['IPSets'] if s['Name'] == ipset_name), None)
+                              if t:
+                                  token = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=t['Id'], Name=ipset_name)['LockToken']
+                                  wafv2.delete_ip_set(Scope='CLOUDFRONT', Id=t['Id'], Name=ipset_name, LockToken=token)
+                          except: pass
+                          try: dynamodb.delete_table(TableName=f'{stack}-{rule}-IPs')
+                          except: pass
+                  else:
+                      webacl = wafv2.get_web_acl(Scope='CLOUDFRONT', Id=wid, Name=wname)
+                      existing = [r for r in webacl['WebACL']['Rules'] if not r['Name'].startswith(f'{stack}-BlockRule-')]
+                      new_rules = []
+                      for rule in rule_names:
+                          ipset_name = f'{stack}-{rule}-BlockedIPs'
+                          table_name = f'{stack}-{rule}-IPs'
+                          try:
+                              res = wafv2.create_ip_set(Scope='CLOUDFRONT', Name=ipset_name, IPAddressVersion='IPV4', Addresses=[])
+                              ipset_arn = res['Summary']['ARN']
+                          except:
+                              ipsets = wafv2.list_ip_sets(Scope='CLOUDFRONT')
+                              ipset_arn = next(s['ARN'] for s in ipsets['IPSets'] if s['Name'] == ipset_name)
+                          try:
+                              dynamodb.create_table(TableName=table_name, BillingMode='PAY_PER_REQUEST',
+                                  AttributeDefinitions=[{'AttributeName': 'ip', 'AttributeType': 'S'}],
+                                  KeySchema=[{'AttributeName': 'ip', 'KeyType': 'HASH'}])
+                              dynamodb.get_waiter('table_exists').wait(TableName=table_name)
+                              dynamodb.update_time_to_live(TableName=table_name,
+                                  TimeToLiveSpecification={'Enabled': True, 'AttributeName': 'ttl'})
+                          except: pass
+                          new_rules.append({
+                              'Name': f'{stack}-BlockRule-{rule}', 'Priority': 0,
+                              'Statement': {'IPSetReferenceStatement': {'ARN': ipset_arn}},
+                              'Action': {'Block': {}},
+                              'VisibilityConfig': {'SampledRequestsEnabled': True, 'CloudWatchMetricsEnabled': True,
+                                                   'MetricName': f'Blocked-{rule}'}})
+                      all_rules = new_rules + existing
+                      for i, r in enumerate(all_rules): r['Priority'] = i
+                      update_webacl_with_retry('CLOUDFRONT', wid, wname, webacl['WebACL']['DefaultAction'],
+                                               all_rules, webacl['WebACL']['VisibilityConfig'])
+                  send_cfn(event, context, 'SUCCESS')
+              except Exception as e:
+                  send_cfn(event, context, 'FAILED', {'Error': str(e)})
+
+  SetupResources:
+    Type: Custom::SetupResources
+    Properties:
+      ServiceToken: !GetAtt WebACLUpdaterFunction.Arn
+      WebACLArn: !Ref WebACLArn
+      RuleNames: !Join [',', !Ref RateLimitRuleNames]
+      StackName: !Ref AWS::StackName
+
+Outputs:
+  SamplerFunctionArn:
+    Value: !GetAtt SamplerFunction.Arn
+    Description: ARN of the Sampler Lambda (replaces EC2)
+
+  LogProcessorFunctionArn:
+    Value: !GetAtt LogProcessorFunction.Arn
+    Description: ARN of the S3 log processor Lambda
+
