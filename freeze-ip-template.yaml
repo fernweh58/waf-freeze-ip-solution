@@ -2,9 +2,17 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: 'WAF IP Blocker - Lambda-based GetSampledRequests processor'
 
 Parameters:
+  WAFScope:
+    Type: String
+    AllowedValues:
+      - CLOUDFRONT
+      - REGIONAL
+    Default: CLOUDFRONT
+    Description: WAF scope. Use CLOUDFRONT for CloudFront distributions, REGIONAL for ALB/API Gateway.
+
   WebACLArn:
     Type: String
-    Description: ARN of the WAF WebACL (Must be a CloudFront Scope Web ACL)
+    Description: ARN of the WAF WebACL
 
   RateLimitRuleNames:
     Type: CommaDelimitedList
@@ -21,7 +29,7 @@ Parameters:
     Description: ARN of the S3 bucket containing WAF logs
 
 Resources:
-  # --- IAM Roles ---
+  # --- IAM 角色 ---
   SamplerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -146,7 +154,7 @@ Resources:
                   - s3:PutBucketNotification
                 Resource: !Ref S3BucketArn
 
-  # --- Sampler Lambda (replaces EC2) ---
+  # --- 主通道：SamplerFunction ---
   SamplerFunction:
     Type: AWS::Lambda::Function
     DependsOn: SetupResources
@@ -162,14 +170,16 @@ Resources:
           STACK_NAME: !Ref AWS::StackName
           RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
           BLOCK_DURATIONS: !Join [',', !Ref BlockDurationMinutes]
+          WAF_SCOPE: !Ref WAFScope
       Code:
         ZipFile: |
           import boto3, os, time, logging
 
           logger = logging.getLogger()
           logger.setLevel(logging.INFO)
-          wafv2 = boto3.client('wafv2', region_name='us-east-1')
-          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+          SCOPE = os.environ['WAF_SCOPE']
+          wafv2 = boto3.client('wafv2') if SCOPE == 'REGIONAL' else boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb')
 
           WEBACL_ARN = os.environ['WEBACL_ARN']
           STACK_NAME = os.environ['STACK_NAME']
@@ -179,7 +189,7 @@ Resources:
           def list_all_ip_sets():
               results, marker = [], None
               while True:
-                  kwargs = {'Scope': 'CLOUDFRONT'}
+                  kwargs = {'Scope': SCOPE}
                   if marker: kwargs['NextMarker'] = marker
                   resp = wafv2.list_ip_sets(**kwargs)
                   results.extend(resp.get('IPSets', []))
@@ -190,7 +200,7 @@ Resources:
           def ip_to_cidr(ip):
               return f'{ip}/128' if ':' in ip else f'{ip}/32'
 
-          # Cache ipset IDs on cold start
+          # 在冷启动时缓存 IPSet ID
           rule_config = {}
           all_ipsets = list_all_ip_sets()
           for idx, rule in enumerate(RULES):
@@ -206,26 +216,27 @@ Resources:
               for rule, cfg in rule_config.items():
                   try:
                       resp = wafv2.get_sampled_requests(
-                          WebAclArn=WEBACL_ARN, RuleMetricName=rule, Scope='CLOUDFRONT',
+                          WebAclArn=WEBACL_ARN, RuleMetricName=rule, Scope=SCOPE,
                           TimeWindow={'StartTime': start_time, 'EndTime': end_time}, MaxItems=500)
                       blocked = {s['Request']['ClientIP'] for s in resp.get('SampledRequests', []) if s.get('Action') == 'BLOCK'}
                       if not blocked: continue
                       for attempt in range(5):
                           try:
-                              ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=cfg['ipset_id'], Name=cfg['ipset_name'])
+                              ipset = wafv2.get_ip_set(Scope=SCOPE, Id=cfg['ipset_id'], Name=cfg['ipset_name'])
                               current = set(ipset['IPSet']['Addresses'])
                               expire = int(time.time()) + cfg['duration'] * 60
-                              changed = False
+                              to_add = set()
                               for ip in blocked:
                                   cidr = ip_to_cidr(ip)
                                   if cidr not in current:
                                       current.add(cidr)
-                                      changed = True
-                                      cfg['table'].put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
-                              if changed:
-                                  wafv2.update_ip_set(Scope='CLOUDFRONT', Id=cfg['ipset_id'], Name=cfg['ipset_name'],
+                                      to_add.add(cidr)
+                              if to_add:
+                                  wafv2.update_ip_set(Scope=SCOPE, Id=cfg['ipset_id'], Name=cfg['ipset_name'],
                                                       Addresses=list(current), LockToken=ipset['LockToken'])
-                                  logger.info(f'Added {len(blocked)} IPs for {rule}')
+                                  for cidr in to_add:
+                                      cfg['table'].put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
+                                  logger.info(f'Added {len(to_add)} IPs for {rule}')
                               break
                           except wafv2.exceptions.WAFOptimisticLockException:
                               if attempt < 4: time.sleep(2 ** attempt)
@@ -260,7 +271,7 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt SamplerSchedule.Arn
 
-  # --- S3 Log Processor Lambda ---
+  # --- 备份通道：LogProcessorFunction ---
   LogProcessorFunction:
     Type: AWS::Lambda::Function
     DependsOn: SetupResources
@@ -274,6 +285,7 @@ Resources:
           STACK_NAME: !Ref AWS::StackName
           RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
           BLOCK_DURATIONS: !Join [',', !Ref BlockDurationMinutes]
+          WAF_SCOPE: !Ref WAFScope
       Code:
         ZipFile: |
           import boto3, json, gzip, os, time, logging
@@ -281,9 +293,10 @@ Resources:
 
           logger = logging.getLogger()
           logger.setLevel(logging.INFO)
+          SCOPE = os.environ['WAF_SCOPE']
           s3 = boto3.client('s3')
-          wafv2 = boto3.client('wafv2', region_name='us-east-1')
-          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+          wafv2 = boto3.client('wafv2') if SCOPE == 'REGIONAL' else boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb')
 
           STACK_NAME = os.environ['STACK_NAME']
           RULES = [r.strip() for r in os.environ['RATE_LIMIT_RULES'].split(',')]
@@ -295,25 +308,13 @@ Resources:
           def list_all_ip_sets():
               results, marker = [], None
               while True:
-                  kwargs = {'Scope': 'CLOUDFRONT'}
+                  kwargs = {'Scope': SCOPE}
                   if marker: kwargs['NextMarker'] = marker
                   resp = wafv2.list_ip_sets(**kwargs)
                   results.extend(resp.get('IPSets', []))
                   marker = resp.get('NextMarker')
                   if not marker: break
               return results
-
-          def update_ipset_with_retry(ipset_id, ipset_name, new_addresses, retries=5):
-              for i in range(retries):
-                  try:
-                      token = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name)['LockToken']
-                      wafv2.update_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name,
-                                          Addresses=new_addresses, LockToken=token)
-                      return True
-                  except wafv2.exceptions.WAFOptimisticLockException:
-                      if i < retries - 1: time.sleep(2 ** i)
-                      else: raise
-              return False
 
           def handler(event, context):
               # 收集所有需要封禁的 IP，按规则分组
@@ -345,22 +346,31 @@ Resources:
                   ipset_id = next((s['Id'] for s in all_ipsets if s['Name'] == ipset_name), None)
                   if not ipset_id: continue
 
-                  ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name)
-                  current = set(ipset['IPSet']['Addresses'])
+                  # 先写 DynamoDB 再更新 IPSet（DynamoDB 失败则 IP 不会被封禁；IPSet 失败则 DynamoDB 有多余记录但 CleanupFunction 会清理）
                   expire = int(time.time()) + dur * 60
-                  added = set()
+                  new_cidrs = set()
                   for ip in ips:
                       cidr = ip_to_cidr(ip)
-                      if cidr not in current:
-                          # 跳过 DynamoDB 中已存在的记录（避免重置过期计时器）
-                          if not table.get_item(Key={'ip': cidr}).get('Item'):
-                              current.add(cidr)
-                              added.add(cidr)
-                  if added:
-                      update_ipset_with_retry(ipset_id, ipset_name, list(current))
-                      for cidr in added:
+                      # 跳过 DynamoDB 中已存在的记录（避免重置过期计时器）
+                      if not table.get_item(Key={'ip': cidr}).get('Item'):
                           table.put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
-                      logger.info(f'Added {len(added)} IPs for {rule_name}')
+                          new_cidrs.add(cidr)
+                  if not new_cidrs: continue
+
+                  # 完整 read-modify-write 重试，每次重试都基于最新 IPSet 状态
+                  for attempt in range(5):
+                      try:
+                          ipset = wafv2.get_ip_set(Scope=SCOPE, Id=ipset_id, Name=ipset_name)
+                          current = set(ipset['IPSet']['Addresses'])
+                          updated = current | new_cidrs
+                          if updated != current:
+                              wafv2.update_ip_set(Scope=SCOPE, Id=ipset_id, Name=ipset_name,
+                                                  Addresses=list(updated), LockToken=ipset['LockToken'])
+                              logger.info(f'Added {len(updated - current)} IPs for {rule_name}')
+                          break
+                      except wafv2.exceptions.WAFOptimisticLockException:
+                          if attempt < 4: time.sleep(2 ** attempt)
+                          else: raise
 
   S3InvokePermission:
     Type: AWS::Lambda::Permission
@@ -370,7 +380,7 @@ Resources:
       Principal: s3.amazonaws.com
       SourceArn: !Ref S3BucketArn
 
-  # --- Cleanup Lambda ---
+  # --- 解封：CleanupFunction ---
   CleanupFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -382,21 +392,23 @@ Resources:
         Variables:
           RATE_LIMIT_RULES: !Join [',', !Ref RateLimitRuleNames]
           STACK_NAME: !Ref AWS::StackName
+          WAF_SCOPE: !Ref WAFScope
       Code:
         ZipFile: |
           import boto3, os, time, logging
 
           logger = logging.getLogger()
           logger.setLevel(logging.INFO)
-          wafv2 = boto3.client('wafv2', region_name='us-east-1')
-          dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
+          SCOPE = os.environ['WAF_SCOPE']
+          wafv2 = boto3.client('wafv2') if SCOPE == 'REGIONAL' else boto3.client('wafv2', region_name='us-east-1')
+          dynamodb = boto3.resource('dynamodb')
           STACK_NAME = os.environ['STACK_NAME']
           RULES = [r.strip() for r in os.environ['RATE_LIMIT_RULES'].split(',')]
 
           def list_all_ip_sets():
               results, marker = [], None
               while True:
-                  kwargs = {'Scope': 'CLOUDFRONT'}
+                  kwargs = {'Scope': SCOPE}
                   if marker: kwargs['NextMarker'] = marker
                   resp = wafv2.list_ip_sets(**kwargs)
                   results.extend(resp.get('IPSets', []))
@@ -429,10 +441,10 @@ Resources:
                   # 先更新 IPSet，成功后再删 DynamoDB（避免 DynamoDB 已删但 IPSet 更新失败导致永久封禁）
                   for attempt in range(5):
                       try:
-                          ipset = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name)
+                          ipset = wafv2.get_ip_set(Scope=SCOPE, Id=ipset_id, Name=ipset_name)
                           current = set(ipset['IPSet']['Addresses'])
                           for ip in expired: current.discard(ip)
-                          wafv2.update_ip_set(Scope='CLOUDFRONT', Id=ipset_id, Name=ipset_name,
+                          wafv2.update_ip_set(Scope=SCOPE, Id=ipset_id, Name=ipset_name,
                                               Addresses=list(current), LockToken=ipset['LockToken'])
                           break
                       except wafv2.exceptions.WAFOptimisticLockException:
@@ -459,7 +471,7 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt CleanupSchedule.Arn
 
-  # --- S3 Notification Setup (Custom Resource) ---
+  # --- S3 通知配置（Custom Resource）---
   S3NotificationSetupFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -510,7 +522,7 @@ Resources:
       BucketArn: !Ref S3BucketArn
       LambdaArn: !GetAtt LogProcessorFunction.Arn
 
-  # --- WebACL Updater (Custom Resource for IPSet/Rule setup & teardown) ---
+  # --- WebACL 配置（Custom Resource，负责 IPSet/Rule 的创建与清理）---
   WebACLUpdaterFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -522,9 +534,6 @@ Resources:
         ZipFile: |
           import boto3, json, time, urllib.request
 
-          wafv2 = boto3.client('wafv2', region_name='us-east-1')
-          dynamodb = boto3.client('dynamodb', region_name='us-east-1')
-
           def send_cfn(event, context, status, data={}):
               body = json.dumps({'Status': status, 'Reason': str(data.get('Error', '')),
                   'PhysicalResourceId': context.log_stream_name, 'StackId': event['StackId'],
@@ -534,73 +543,77 @@ Resources:
               req.get_method = lambda: 'PUT'
               urllib.request.urlopen(req)
 
-          def list_all_ip_sets():
-              results, marker = [], None
-              while True:
-                  kwargs = {'Scope': 'CLOUDFRONT'}
-                  if marker: kwargs['NextMarker'] = marker
-                  resp = wafv2.list_ip_sets(**kwargs)
-                  results.extend(resp.get('IPSets', []))
-                  marker = resp.get('NextMarker')
-                  if not marker: break
-              return results
-
-          def update_webacl_with_retry(scope, wid, wname, default_action, rules, vis, retries=5):
-              for i in range(retries):
-                  try:
-                      token = wafv2.get_web_acl(Scope=scope, Id=wid, Name=wname)['LockToken']
-                      wafv2.update_web_acl(Scope=scope, Id=wid, Name=wname, DefaultAction=default_action,
-                                           Rules=rules, VisibilityConfig=vis, LockToken=token)
-                      return
-                  except wafv2.exceptions.WAFOptimisticLockException:
-                      if i < retries - 1: time.sleep(2 ** i)
-                      else: raise
-
           def handler(event, context):
               try:
                   props = event['ResourceProperties']
                   webacl_arn = props['WebACLArn']
+                  scope = props['WAFScope']
                   rule_names = [r.strip() for r in props['RuleNames'].split(',')]
                   stack = props['StackName']
+                  wafv2_client = boto3.client('wafv2') if scope == 'REGIONAL' else boto3.client('wafv2', region_name='us-east-1')
+                  dynamodb_client = boto3.client('dynamodb')
                   parts = webacl_arn.split('/')
                   wname, wid = parts[-2], parts[-1]
 
+                  def list_all_ip_sets():
+                      results, marker = [], None
+                      while True:
+                          kwargs = {'Scope': scope}
+                          if marker: kwargs['NextMarker'] = marker
+                          resp = wafv2_client.list_ip_sets(**kwargs)
+                          results.extend(resp.get('IPSets', []))
+                          marker = resp.get('NextMarker')
+                          if not marker: break
+                      return results
+
+                  def update_webacl_with_retry(retries=5):
+                      for i in range(retries):
+                          try:
+                              token = wafv2_client.get_web_acl(Scope=scope, Id=wid, Name=wname)['LockToken']
+                              wafv2_client.update_web_acl(Scope=scope, Id=wid, Name=wname, DefaultAction=default_action,
+                                                   Rules=rules, VisibilityConfig=vis, LockToken=token)
+                              return
+                          except wafv2_client.exceptions.WAFOptimisticLockException:
+                              if i < retries - 1: time.sleep(2 ** i)
+                              else: raise
+
                   if event['RequestType'] == 'Delete':
-                      webacl = wafv2.get_web_acl(Scope='CLOUDFRONT', Id=wid, Name=wname)
+                      webacl = wafv2_client.get_web_acl(Scope=scope, Id=wid, Name=wname)
                       rules = [r for r in webacl['WebACL']['Rules'] if not r['Name'].startswith(f'{stack}-BlockRule-')]
                       for i, r in enumerate(rules): r['Priority'] = i
-                      update_webacl_with_retry('CLOUDFRONT', wid, wname, webacl['WebACL']['DefaultAction'],
-                                               rules, webacl['WebACL']['VisibilityConfig'])
+                      default_action = webacl['WebACL']['DefaultAction']
+                      vis = webacl['WebACL']['VisibilityConfig']
+                      update_webacl_with_retry()
                       for rule in rule_names:
                           ipset_name = f'{stack}-{rule}-BlockedIPs'
                           try:
                               ipsets = list_all_ip_sets()
                               t = next((s for s in ipsets if s['Name'] == ipset_name), None)
                               if t:
-                                  token = wafv2.get_ip_set(Scope='CLOUDFRONT', Id=t['Id'], Name=ipset_name)['LockToken']
-                                  wafv2.delete_ip_set(Scope='CLOUDFRONT', Id=t['Id'], Name=ipset_name, LockToken=token)
+                                  token = wafv2_client.get_ip_set(Scope=scope, Id=t['Id'], Name=ipset_name)['LockToken']
+                                  wafv2_client.delete_ip_set(Scope=scope, Id=t['Id'], Name=ipset_name, LockToken=token)
                           except: pass
-                          try: dynamodb.delete_table(TableName=f'{stack}-{rule}-IPs')
+                          try: dynamodb_client.delete_table(TableName=f'{stack}-{rule}-IPs')
                           except: pass
                   else:
-                      webacl = wafv2.get_web_acl(Scope='CLOUDFRONT', Id=wid, Name=wname)
+                      webacl = wafv2_client.get_web_acl(Scope=scope, Id=wid, Name=wname)
                       existing = [r for r in webacl['WebACL']['Rules'] if not r['Name'].startswith(f'{stack}-BlockRule-')]
                       new_rules = []
                       for rule in rule_names:
                           ipset_name = f'{stack}-{rule}-BlockedIPs'
                           table_name = f'{stack}-{rule}-IPs'
                           try:
-                              res = wafv2.create_ip_set(Scope='CLOUDFRONT', Name=ipset_name, IPAddressVersion='IPV4', Addresses=[])
+                              res = wafv2_client.create_ip_set(Scope=scope, Name=ipset_name, IPAddressVersion='IPV4', Addresses=[])
                               ipset_arn = res['Summary']['ARN']
                           except:
                               ipsets = list_all_ip_sets()
                               ipset_arn = next(s['ARN'] for s in ipsets if s['Name'] == ipset_name)
                           try:
-                              dynamodb.create_table(TableName=table_name, BillingMode='PAY_PER_REQUEST',
+                              dynamodb_client.create_table(TableName=table_name, BillingMode='PAY_PER_REQUEST',
                                   AttributeDefinitions=[{'AttributeName': 'ip', 'AttributeType': 'S'}],
                                   KeySchema=[{'AttributeName': 'ip', 'KeyType': 'HASH'}])
-                              dynamodb.get_waiter('table_exists').wait(TableName=table_name)
-                              dynamodb.update_time_to_live(TableName=table_name,
+                              dynamodb_client.get_waiter('table_exists').wait(TableName=table_name)
+                              dynamodb_client.update_time_to_live(TableName=table_name,
                                   TimeToLiveSpecification={'Enabled': True, 'AttributeName': 'ttl'})
                           except: pass
                           new_rules.append({
@@ -609,10 +622,11 @@ Resources:
                               'Action': {'Block': {}},
                               'VisibilityConfig': {'SampledRequestsEnabled': True, 'CloudWatchMetricsEnabled': True,
                                                    'MetricName': f'Blocked-{rule}'}})
-                      all_rules = new_rules + existing
-                      for i, r in enumerate(all_rules): r['Priority'] = i
-                      update_webacl_with_retry('CLOUDFRONT', wid, wname, webacl['WebACL']['DefaultAction'],
-                                               all_rules, webacl['WebACL']['VisibilityConfig'])
+                      rules = new_rules + existing
+                      for i, r in enumerate(rules): r['Priority'] = i
+                      default_action = webacl['WebACL']['DefaultAction']
+                      vis = webacl['WebACL']['VisibilityConfig']
+                      update_webacl_with_retry()
                   send_cfn(event, context, 'SUCCESS')
               except Exception as e:
                   send_cfn(event, context, 'FAILED', {'Error': str(e)})
@@ -622,6 +636,7 @@ Resources:
     Properties:
       ServiceToken: !GetAtt WebACLUpdaterFunction.Arn
       WebACLArn: !Ref WebACLArn
+      WAFScope: !Ref WAFScope
       RuleNames: !Join [',', !Ref RateLimitRuleNames]
       StackName: !Ref AWS::StackName
 
