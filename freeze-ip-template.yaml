@@ -220,23 +220,23 @@ Resources:
                           TimeWindow={'StartTime': start_time, 'EndTime': end_time}, MaxItems=500)
                       blocked = {s['Request']['ClientIP'] for s in resp.get('SampledRequests', []) if s.get('Action') == 'BLOCK'}
                       if not blocked: continue
+                      # 先写 DynamoDB 再更新 IPSet
+                      expire = int(time.time()) + cfg['duration'] * 60
+                      new_cidrs = set()
+                      for ip in blocked:
+                          cidr = ip_to_cidr(ip)
+                          cfg['table'].put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
+                          new_cidrs.add(cidr)
+                      # 完整 read-modify-write 重试，每次重试都基于最新 IPSet 状态
                       for attempt in range(5):
                           try:
                               ipset = wafv2.get_ip_set(Scope=SCOPE, Id=cfg['ipset_id'], Name=cfg['ipset_name'])
                               current = set(ipset['IPSet']['Addresses'])
-                              expire = int(time.time()) + cfg['duration'] * 60
-                              to_add = set()
-                              for ip in blocked:
-                                  cidr = ip_to_cidr(ip)
-                                  if cidr not in current:
-                                      current.add(cidr)
-                                      to_add.add(cidr)
-                              if to_add:
+                              updated = current | new_cidrs
+                              if updated != current:
                                   wafv2.update_ip_set(Scope=SCOPE, Id=cfg['ipset_id'], Name=cfg['ipset_name'],
-                                                      Addresses=list(current), LockToken=ipset['LockToken'])
-                                  for cidr in to_add:
-                                      cfg['table'].put_item(Item={'ip': cidr, 'expire_time': expire, 'ttl': expire})
-                                  logger.info(f'Added {len(to_add)} IPs for {rule}')
+                                                      Addresses=list(updated), LockToken=ipset['LockToken'])
+                                  logger.info(f'Added {len(updated - current)} IPs for {rule}')
                               break
                           except wafv2.exceptions.WAFOptimisticLockException:
                               if attempt < 4: time.sleep(2 ** attempt)
@@ -346,7 +346,7 @@ Resources:
                   ipset_id = next((s['Id'] for s in all_ipsets if s['Name'] == ipset_name), None)
                   if not ipset_id: continue
 
-                  # 先写 DynamoDB 再更新 IPSet（DynamoDB 失败则 IP 不会被封禁；IPSet 失败则 DynamoDB 有多余记录但 CleanupFunction 会清理）
+                  # 先写 DynamoDB 再更新 IPSet
                   expire = int(time.time()) + dur * 60
                   new_cidrs = set()
                   for ip in ips:
